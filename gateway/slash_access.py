@@ -155,7 +155,14 @@ def policy_from_extra(extra: dict, scope: str) -> SlashAccessPolicy:
     cmds = _coerce_command_list(extra.get(cmd_key))
     if scope == "dm" and not cmds:
         cmds = _coerce_command_list(extra.get("group_user_allowed_commands"))
-    return SlashAccessPolicy(enabled=bool(admin_ids), admin_user_ids=admin_ids, user_allowed_commands=cmds)
+    command_only_dm = scope == "dm" and extra.get("command_only_dm") is True
+    if command_only_dm:
+        cmds = cmds | {"status"}
+    return SlashAccessPolicy(
+        enabled=bool(admin_ids) or command_only_dm,
+        admin_user_ids=admin_ids,
+        user_allowed_commands=cmds,
+    )
 
 
 def policy_for_source(gateway_config: Any, source: Any) -> SlashAccessPolicy:
@@ -226,9 +233,6 @@ def policy_for_chat_type(extra: Any, chat_type: Any) -> SlashAccessPolicy:
     return dm_policy if dm_policy.enabled else group_policy
 
 
-__all__ = ["SlashAccessPolicy", "policy_for_chat_type", "policy_for_source", "policy_from_extra"]
-
-
 
 def policy_for_runner_source(runner: Any, source: Any) -> SlashAccessPolicy:
     """Slash-gating policy from the profile whose bot received ``source``.
@@ -252,3 +256,63 @@ def policy_for_runner_source(runner: Any, source: Any) -> SlashAccessPolicy:
         if config is None:
             return _FAIL_CLOSED_POLICY
     return policy_for_source(config, source)
+
+
+def command_only_dm_for_runner_source(runner: Any, source: Any) -> bool:
+    """Whether the receiving Telegram profile enables command-only DM mode."""
+    if source is None:
+        return False
+
+    platform = getattr(source, "platform", None)
+    platform_name = str(getattr(platform, "value", platform))
+    if platform_name != "telegram":
+        return False
+
+    config = getattr(runner, "config", None)
+    if config is None:
+        return True
+
+    if getattr(config, "multiplex_profiles", False):
+        from gateway.session_identity import identity_of
+
+        identity = identity_of(source)
+        owner = identity.transport_profile if identity is not None else getattr(source, "profile", None)
+        primary = getattr(runner, "_primary_profile_name", None) or "default"
+        if owner and owner != primary:
+            config = (getattr(runner, "_profile_configs", None) or {}).get(owner)
+            if config is None:
+                return True
+
+    platforms = getattr(config, "platforms", None)
+    if platforms is None and isinstance(config, dict):
+        platforms = config.get("platforms")
+
+    platform_config = None
+    if platforms is not None:
+        try:
+            platform_config = platforms.get(platform)
+        except Exception:
+            pass
+        if platform_config is None:
+            try:
+                platform_config = platforms.get(platform_name)
+            except Exception:
+                pass
+
+    # Missing Telegram configuration is unresolved: fail closed.
+    if platform_config is None:
+        return True
+
+    extra = getattr(platform_config, "extra", None)
+    if not isinstance(extra, dict):
+        extra = platform_config if isinstance(platform_config, dict) else {}
+    return extra.get("command_only_dm") is True
+
+
+__all__ = [
+    "SlashAccessPolicy",
+    "command_only_dm_for_runner_source",
+    "policy_for_chat_type",
+    "policy_for_source",
+    "policy_from_extra",
+]

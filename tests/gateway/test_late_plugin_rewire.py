@@ -103,6 +103,89 @@ class _PtbApp:
         self.handlers[group].append(handler)
 
 
+
+def test_telegram_command_only_suppresses_initial_and_late_plugin_handlers():
+    app = _PtbApp()
+    adapter = TelegramAdapter(PlatformConfig(
+        enabled=True, token="t", extra={"command_only_dm": True}
+    ))
+    manager = PluginManager()
+    initial_ctx = PluginContext(
+        manifest=PluginManifest(name="initial-blocked-plugin", version="0", description=""),
+        manager=manager,
+    )
+    late_ctx = PluginContext(
+        manifest=PluginManifest(name="late-blocked-plugin", version="0", description=""),
+        manager=manager,
+    )
+    calls = []
+    initial_handler = object()
+    late_handler = object()
+
+    def initial_factory(native, owner):
+        calls.append(("initial", native, owner))
+        native.add_handler(initial_handler, group=0)
+
+    def late_factory(native, owner):
+        calls.append(("late", native, owner))
+        native.add_handler(late_handler, group=0)
+
+    initial_ctx.register_platform_handler("telegram", initial_factory)
+
+    with patch("hermes_cli.plugins.get_plugin_manager", return_value=manager):
+        # Initial plugin factory exists before connect wires handlers.
+        adapter._wire_plugin_handlers(app)
+        adapter._register_handlers(app)
+
+        # A second plugin appears after Telegram has connected.
+        late_ctx.register_platform_handler("telegram", late_factory)
+        adapter.rewire_plugin_handlers()
+        adapter.rewire_plugin_handlers()
+
+    assert calls == []
+    assert all(
+        handler not in handlers
+        for handlers in app.handlers.values()
+        for handler in (initial_handler, late_handler)
+    )
+    assert any(
+        getattr(getattr(handler, "callback", None), "__self__", None) is adapter
+        and getattr(handler.callback, "__name__", None) == "_handle_command"
+        for handler in app.handlers[0]
+    )
+
+def test_telegram_command_only_rewire_retires_existing_plugin_handlers():
+    app = _PtbApp()
+    adapter = TelegramAdapter(PlatformConfig(enabled=True, token="t", extra={}))
+    manager = PluginManager()
+    ctx = PluginContext(
+        manifest=PluginManifest(name="retired-plugin", version="0", description=""),
+        manager=manager,
+    )
+    group0_handler = object()
+    group99_handler = object()
+    calls = []
+
+    def factory(native, owner):
+        calls.append((native, owner))
+        native.add_handler(group0_handler, group=0)
+        native.add_handler(group99_handler, group=99)
+
+    ctx.register_platform_handler("telegram", factory)
+
+    with patch("hermes_cli.plugins.get_plugin_manager", return_value=manager):
+        adapter._wire_plugin_handlers(app)
+        assert group0_handler in app.handlers[0]
+        assert group99_handler in app.handlers[99]
+
+        adapter.config.extra["command_only_dm"] = True
+        adapter.rewire_plugin_handlers()
+        adapter.rewire_plugin_handlers()
+
+    assert len(calls) == 1
+    assert all(group0_handler not in handlers for handlers in app.handlers.values())
+    assert all(group99_handler not in handlers for handlers in app.handlers.values())
+
 def test_telegram_late_plugin_handler_precedes_core_catch_all():
     app = _PtbApp()
     adapter = TelegramAdapter(PlatformConfig(enabled=True, token="t", extra={}))

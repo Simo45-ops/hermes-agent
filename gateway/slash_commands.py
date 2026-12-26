@@ -360,6 +360,12 @@ class GatewaySlashCommandsMixin(
         scope = t("gateway.whoami.scope_dm" if chat_type in {"dm", "direct", "private", ""} else "gateway.whoami.scope_group")
         user_id = (source.user_id if source else None) or "?"
         head = t("gateway.whoami.header", platform=platform, scope=scope, user_id=user_id)
+        from gateway.slash_access import command_only_dm_for_runner_source
+
+        if command_only_dm_for_runner_source(self, source):
+            commands = ", ".join(map(display_command, ("help", "whoami", "status")))
+            return head + t("gateway.whoami.tier_user", commands=commands)
+
         if not policy.enabled:
             return head + t("gateway.whoami.tier_unrestricted")
         if policy.is_admin(user_id):
@@ -798,6 +804,20 @@ class GatewaySlashCommandsMixin(
 
     async def _handle_help_command(self, event: MessageEvent) -> str:
         """Handle /help — list available commands; ``/help <page>`` is the paginated full list."""
+        from gateway.slash_access import command_only_dm_for_runner_source
+
+        if command_only_dm_for_runner_source(self, event.source):
+            if event.get_command_args().strip():
+                return "Only the argument-free /help command is available."
+
+            return self._telegramized_command_reply(
+                event,
+                "📖 Hermes Commands\n\n"
+                "`/help` — Show available commands\n"
+                "`/whoami` — Show your slash command access\n"
+                "`/status` — Show session, model, token, and context info",
+            )
+
         args = event.get_command_args().strip()
         # A page is the full listing, its own ``help-pages`` permission; without it the one-page help.
         paged = args.isdigit() and not self._check_slash_access(event.source, "help-pages")

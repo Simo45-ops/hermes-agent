@@ -67,6 +67,47 @@ class TestPolicyFromExtra:
         assert gp2.is_admin("222") is True
 
 
+
+def test_command_only_dm_enables_gating_without_admins():
+    p = policy_from_extra(
+        {"command_only_dm": True, "user_allowed_commands": ["status"]},
+        "dm",
+    )
+    assert p.enabled is True
+    assert p.admin_user_ids == frozenset()
+    assert p.can_run("999", "help") is True
+    assert p.can_run("999", "whoami") is True
+    assert p.can_run("999", "status") is True
+    assert p.can_run("999", "stop") is False
+
+
+def test_command_only_dm_allows_status_without_explicit_allowlist():
+    p = policy_from_extra({"command_only_dm": True}, "dm")
+
+    assert p.can_run("999", "help") is True
+    assert p.can_run("999", "whoami") is True
+    assert p.can_run("999", "status") is True
+    assert p.can_run("999", "stop") is False
+
+
+def test_command_only_dm_does_not_enable_group_gating():
+    p = policy_from_extra(
+        {"command_only_dm": True, "user_allowed_commands": ["status"]},
+        "group",
+    )
+    assert p.enabled is False
+    assert p.can_run("999", "stop") is True
+
+
+def test_command_only_dm_does_not_change_policy_when_disabled():
+    p = policy_from_extra(
+        {"command_only_dm": False, "user_allowed_commands": ["status"]},
+        "dm",
+    )
+    assert p.enabled is False
+    assert p.can_run("999", "stop") is True
+
+
 # ---------------------------------------------------------------------------
 # policy_for_source — wires GatewayConfig + SessionSource together
 # ---------------------------------------------------------------------------
@@ -169,3 +210,101 @@ def test_blank_chat_type_both_scopes_gated_grants_only_the_intersection():
     assert p.can_run("999", "group-only") is False
     assert p.can_run("999", "shared") is True
     assert p.can_run("999", "help") is True
+
+
+def test_command_only_setting_uses_receiving_secondary_profile(monkeypatch):
+    from types import SimpleNamespace
+    from gateway.slash_access import command_only_dm_for_runner_source
+
+    primary = GatewayConfig(platforms={
+        Platform.TELEGRAM: PlatformConfig(
+            enabled=True, extra={"command_only_dm": False}
+        )
+    })
+    secondary = GatewayConfig(platforms={
+        Platform.TELEGRAM: PlatformConfig(
+            enabled=True, extra={"command_only_dm": True}
+        )
+    })
+    runner = SimpleNamespace(
+        config=SimpleNamespace(multiplex_profiles=True, platforms=primary.platforms),
+        _primary_profile_name="default",
+        _profile_configs={"secondary": secondary},
+    )
+    source = SessionSource(
+        platform=Platform.TELEGRAM, chat_id="42", chat_type="dm",
+        user_id="42", profile="secondary",
+    )
+    monkeypatch.setattr(
+        "gateway.session_identity.identity_of",
+        lambda _source: SimpleNamespace(transport_profile="secondary"),
+    )
+
+    assert command_only_dm_for_runner_source(runner, source) is True
+
+
+def test_command_only_setting_missing_secondary_config_fails_closed(monkeypatch):
+    from types import SimpleNamespace
+    from gateway.slash_access import command_only_dm_for_runner_source
+
+    runner = SimpleNamespace(
+        config=SimpleNamespace(multiplex_profiles=True, platforms={}),
+        _primary_profile_name="default",
+        _profile_configs={},
+    )
+    source = SessionSource(
+        platform=Platform.TELEGRAM, chat_id="42", chat_type="dm",
+        user_id="42", profile="secondary",
+    )
+    monkeypatch.setattr(
+        "gateway.session_identity.identity_of",
+        lambda _source: SimpleNamespace(transport_profile="secondary"),
+    )
+
+    assert command_only_dm_for_runner_source(runner, source) is True
+
+
+
+def test_command_only_setting_missing_primary_telegram_config_fails_closed():
+    from types import SimpleNamespace
+    from gateway.slash_access import command_only_dm_for_runner_source
+
+    runner = SimpleNamespace(
+        config=SimpleNamespace(multiplex_profiles=False, platforms={})
+    )
+    source = SessionSource(
+        platform=Platform.TELEGRAM, chat_id="42", chat_type="dm", user_id="42"
+    )
+
+    assert command_only_dm_for_runner_source(runner, source) is True
+
+
+def test_command_only_setting_explicit_false_remains_disabled():
+    from types import SimpleNamespace
+    from gateway.slash_access import command_only_dm_for_runner_source
+
+    runner = SimpleNamespace(
+        config=SimpleNamespace(
+            multiplex_profiles=False,
+            platforms={
+                Platform.TELEGRAM: PlatformConfig(
+                    enabled=True, extra={"command_only_dm": False}
+                )
+            },
+        )
+    )
+    source = SessionSource(
+        platform=Platform.TELEGRAM, chat_id="42", chat_type="dm", user_id="42"
+    )
+
+    assert command_only_dm_for_runner_source(runner, source) is False
+
+def test_command_only_setting_does_not_affect_other_platforms():
+    from types import SimpleNamespace
+    from gateway.slash_access import command_only_dm_for_runner_source
+
+    runner = SimpleNamespace(config=None)
+    source = SessionSource(
+        platform=Platform.DISCORD, chat_id="42", chat_type="dm", user_id="42"
+    )
+    assert command_only_dm_for_runner_source(runner, source) is False
