@@ -1476,6 +1476,17 @@ def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: boo
     # Treat client_kwargs as read-only: callers pass agent._client_kwargs, and in-place mutation
     # leaks into later requests (a torn-down httpx transport got reused).
     client_kwargs = dict(client_kwargs)
+    # Route only this per-client copy through the profile-scoped local Nous proxy.
+    # The agent retains its upstream Nous OAuth credential.
+    from agent.nous_proxy_routing import resolve_nous_primary_client_config
+    client_kwargs["base_url"], client_kwargs["api_key"] = (
+        resolve_nous_primary_client_config(
+            provider=getattr(agent, "provider", ""),
+            api_mode=getattr(agent, "api_mode", ""),
+            upstream_base_url=client_kwargs.get("base_url", ""),
+            upstream_api_key=client_kwargs.get("api_key", ""),
+        )
+    )
     if client_kwargs.get("base_url"):
         client_kwargs["base_url"] = _to_openai_base_url(client_kwargs["base_url"])
     try:

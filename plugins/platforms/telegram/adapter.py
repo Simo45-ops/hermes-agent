@@ -593,6 +593,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         # DM topics whose thread-less opener may still arrive (#136567); see TelegramTopicRoutingMixin.
         self._pending_created_topics: dict[tuple[str, str], tuple[str, float, float]] = {}
         self._forum_command_registered: set[int] = set()  # forum chats with commands registered
+        self._command_only_group_menu_cleanup_attempted: set[int] = set()
+        self._command_only_group_menu_cleanup_inflight: set[int] = set()
         self._command_menu_fingerprint: str = ""  # language + menu payload last pushed via set_my_commands
         self._forum_lock = asyncio.Lock()
         # Status indicator: bot short description "Online"/"Offline" on connect/clean disconnect. Off by
@@ -824,6 +826,31 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         extra = getattr(getattr(self, "config", None), "extra", None) or {}
         return str(extra.get("unauthorized_dm_behavior", "")).strip().lower() in ("pair", "decline")
 
+    def _command_only_dm_enabled(self) -> bool:
+        extra = getattr(getattr(self, "config", None), "extra", None)
+        return isinstance(extra, dict) and extra.get("command_only_dm") is True
+
+    def _command_only_message_allowed(self, message: Message, source) -> bool:
+        """Only exact, argument-free control commands in private Telegram chats."""
+        if getattr(source, "chat_type", None) != "dm":
+            return False
+
+        text = getattr(message, "text", None)
+        if not isinstance(text, str) or re.fullmatch(
+            r"/(?:help|whoami|status)(?:@[A-Za-z0-9_]+)?", text, flags=re.IGNORECASE
+        ) is None:
+            return False
+
+        # Commands cannot carry media, replies, forwards, captions, or other payloads.
+        forbidden_fields = (
+            "caption", "photo", "video", "animation", "audio", "voice", "video_note",
+            "document", "sticker", "location", "venue", "contact", "poll", "dice",
+            "game", "reply_to_message", "reply_to_story", "external_reply",
+            "forward_origin", "forward_from", "forward_from_chat", "forward_date",
+            "media_group_id", "business_connection_id",
+        )
+        return not any(getattr(message, field, None) for field in forbidden_fields)
+
     def _is_user_authorized_from_message(self, message: Message) -> bool:
         """Intake auth prefilter, run BEFORE batching/event construction/group observation.
 
@@ -831,6 +858,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         there is no allowlist or pairing is the unauthorized-DM behavior."""
         refresh_telegram_gates(self)
         source = self._source_from_message_for_auth(message)
+        if self._command_only_dm_enabled() and not self._command_only_message_allowed(message, source):
+            return False
         user_id = source.user_id
         # No identity → service message or channel post without sender_chat; defer to message gating.
         if not user_id:
@@ -2506,6 +2535,96 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         from hermes_cli.commands_platforms import telegram_menu_commands, telegram_menu_max_commands
         if not self._bot:
             return
+
+        if self._command_only_dm_enabled():
+            from telegram import BotCommandScopeChat
+            from hermes_cli.commands_platforms import telegram_bot_commands
+
+            allowed = {"help", "whoami", "status"}
+            menu_commands = [
+                (name, desc)
+                for name, desc in telegram_bot_commands(include_plugins=False)
+                if name in allowed
+            ]
+            found = {name for name, _ in menu_commands}
+            if found != allowed:
+                logger.error(
+                    "[%s] Command-only menu catalog incomplete; expected %s, found %s",
+                    self.name, sorted(allowed), sorted(found),
+                )
+                registered = getattr(self, "_forum_command_registered", set())
+                for chat_id in sorted(registered):
+                    try:
+                        await self._bot.delete_my_commands(
+                            scope=BotCommandScopeChat(chat_id=chat_id)
+                        )
+                        registered.discard(chat_id)
+                    except Exception as exc:
+                        logger.warning(
+                            "[%s] Could not remove forum command menu for %s: %s",
+                            self.name, chat_id, _redact_telegram_error_text(exc),
+                        )
+
+                for label, scope in (
+                    ("default", BotCommandScopeDefault()),
+                    ("private chats", BotCommandScopeAllPrivateChats()),
+                    ("groups", BotCommandScopeAllGroupChats()),
+                ):
+                    try:
+                        await self._bot.delete_my_commands(scope=scope)
+                        logger.warning(
+                            "[%s] Removed stale command menu for %s after catalog failure",
+                            self.name, label,
+                        )
+                    except Exception as exc:
+                        logger.error(
+                            "[%s] Could not remove stale command menu for %s: %s",
+                            self.name, label, _redact_telegram_error_text(exc),
+                        )
+                return
+
+            bot_commands = self._bot_commands(menu_commands)
+            self._command_menu_fingerprint = self._menu_fingerprint(menu_commands)
+
+            registered = getattr(self, "_forum_command_registered", set())
+            for chat_id in sorted(registered):
+                try:
+                    await self._bot.delete_my_commands(
+                        scope=BotCommandScopeChat(chat_id=chat_id)
+                    )
+                    registered.discard(chat_id)
+                    logger.info(
+                        "[%s] Removed command menu override for forum chat %s",
+                        self.name, chat_id,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "[%s] Could not remove forum command menu for %s: %s",
+                        self.name, chat_id, _redact_telegram_error_text(exc),
+                    )
+
+            operations = (
+                ("default", "delete", BotCommandScopeDefault()),
+                ("groups", "delete", BotCommandScopeAllGroupChats()),
+                ("private chats", "set", BotCommandScopeAllPrivateChats()),
+            )
+            for label, operation, scope in operations:
+                try:
+                    if operation == "set":
+                        await self._bot.set_my_commands(bot_commands, scope=scope)
+                    else:
+                        await self._bot.delete_my_commands(scope=scope)
+                    logger.info(
+                        "[%s] Command-only Telegram menu configured for %s",
+                        self.name, label,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "[%s] Could not configure command-only menu for %s: %s",
+                        self.name, label, _redact_telegram_error_text(exc),
+                    )
+            return
+
         # Telegram allows 100 commands but has an undocumented ~4KB payload limit; default cap 60.
         max_commands = telegram_menu_max_commands()
         # Skill discovery resolves every skill path on disk; a slow filesystem after a reconnect must
@@ -2566,6 +2685,48 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             if self._post_connect_task is asyncio.current_task():
                 self._post_connect_task = None
 
+    async def _clear_command_only_group_menu(self, update) -> Optional[str]:
+        """Remove stale per-chat command menus while command-only mode is active."""
+        message = getattr(update, "effective_message", None)
+        chat = getattr(message, "chat", None) or getattr(update, "effective_chat", None)
+        chat_type = getattr(chat, "type", None)
+        if chat_type not in {"group", "supergroup", "channel"}:
+            return chat_type
+
+        chat_id = getattr(chat, "id", None)
+        if not isinstance(chat_id, int) or isinstance(chat_id, bool):
+            return chat_type
+
+        attempted = getattr(self, "_command_only_group_menu_cleanup_attempted", None)
+        if not isinstance(attempted, set):
+            attempted = set()
+            self._command_only_group_menu_cleanup_attempted = attempted
+        inflight = getattr(self, "_command_only_group_menu_cleanup_inflight", None)
+        if not isinstance(inflight, set):
+            inflight = set()
+            self._command_only_group_menu_cleanup_inflight = inflight
+
+        if chat_id in attempted or chat_id in inflight:
+            return chat_type
+
+        inflight.add(chat_id)
+        try:
+            from telegram import BotCommandScopeChat
+            await self._bot.delete_my_commands(scope=BotCommandScopeChat(chat_id=chat_id))
+            attempted.add(chat_id)
+            registered = getattr(self, "_forum_command_registered", None)
+            if isinstance(registered, set):
+                registered.discard(chat_id)
+        except Exception as exc:
+            logger.debug(
+                "[%s] command-only group menu cleanup failed for chat %s: %s",
+                self.name, chat_id, exc,
+            )
+        finally:
+            inflight.discard(chat_id)
+
+        return chat_type
+
     async def _on_platform_update(self, update, context) -> None:
         """Catch-all PTB handler (group 99) firing ``gateway_platform_event`` per inbound update with a
         stable envelope (no raw SDK objects) and an internal auth source. Never raises into PTB."""
@@ -2574,6 +2735,17 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         admission = getattr(self, "_update_admission", None)
         if admission is None or admission.get() is None:
             self._updates_dispatched_total = getattr(self, "_updates_dispatched_total", 0) + 1
+        if self._command_only_dm_enabled():
+            chat_type = await self._clear_command_only_group_menu(update)
+            if (
+                chat_type in {"group", "supergroup", "channel"}
+                or getattr(update, "message_reaction", None) is not None
+                or getattr(update, "edited_message", None) is not None
+            ):
+                claim = admission.get() if admission is not None else None
+                if claim is None or not getattr(claim, "failed", False):
+                    self._accept_update()
+            return
         handler: Optional[Callable[[dict[str, Any], Any], Awaitable[None]]] = getattr(self, "_platform_event_handler", None)
         if handler is None:
             return
@@ -2743,6 +2915,15 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
 
     def _wire_plugin_handlers(self, native: Any = None) -> None:
         """PTB dispatches the first match per group. Keep late plugin handlers ahead of core catch-alls."""
+        if self._command_only_dm_enabled():
+            # Retire previously wired plugin handlers and suppress new plugin handlers.
+            from gateway.run_plugin_rewire import wire_platform_handlers
+
+            if self._plugin_handler_native is not native or self._plugin_handlers_wired is None:
+                self._plugin_handler_native, self._plugin_handlers_wired = native, {}
+            wire_platform_handlers(self, native, [])
+            return
+
         handlers = getattr(native, "handlers", None)
         if not isinstance(handlers, dict) or not (core_ids := getattr(self, "_core_handler_ids", None)):
             return super()._wire_plugin_handlers(native)
@@ -4261,6 +4442,10 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         inline_query = getattr(update, "inline_query", None)
         if inline_query is None:
             return
+        if self._command_only_dm_enabled():
+            with contextlib.suppress(Exception):
+                await inline_query.answer([], cache_time=0, is_personal=True)
+            return
         from_user = getattr(inline_query, "from_user", None)
         user_id = str(getattr(from_user, "id", "") or "").strip()
         try:
@@ -4322,6 +4507,10 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         """Dispatch inline keyboard button clicks on the callback_data prefix."""
         query = update.callback_query
         if not query:
+            return
+        if self._command_only_dm_enabled():
+            with contextlib.suppress(Exception):
+                await query.answer("Only /help, /whoami, and /status are enabled in private chats.")
             return
         self._accept_update()
         # DM Topics can omit the tapped card (#162919); edits of our DM cards keep its index current.
@@ -5835,6 +6024,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
     async def _ensure_forum_commands(self, message) -> None:
         """Lazy-register bot commands for forum supergroups (topics don't inherit AllGroupChats scope;
         Telegram resolves via BotCommandScopeChat)."""
+        if self._command_only_dm_enabled():
+            return
         async with self._forum_lock:
             try:
                 chat = getattr(message, "chat", None)

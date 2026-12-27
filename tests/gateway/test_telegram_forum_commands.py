@@ -20,6 +20,7 @@ def _make_test_adapter():
     # ``name`` is a property derived from platform.value.title()
     adapter._bot = MagicMock()
     adapter._bot.set_my_commands = AsyncMock()
+    adapter._bot.delete_my_commands = AsyncMock()
     adapter._forum_command_registered = set()
     adapter._forum_lock = asyncio.Lock()
     return adapter
@@ -117,3 +118,206 @@ async def test_command_menu_skill_scan_runs_off_the_event_loop():
     adapter = _make_test_adapter()
     forum_msg = _forum_message(chat_id=-123, is_forum=True)
     assert await _menu_build_leaves_loop_free(adapter, lambda: adapter._ensure_forum_commands(forum_msg))
+
+
+@pytest.mark.asyncio
+async def test_command_only_menu_exposes_only_three_private_commands():
+    adapter = _make_test_adapter()
+    adapter.config.extra["command_only_dm"] = True
+    adapter._forum_command_registered = {-123}
+
+    catalog = [
+        ("help", "Help"),
+        ("whoami", "Identity"),
+        ("status", "Status"),
+        ("stop", "Stop session"),
+        ("terminal", "Terminal"),
+    ]
+    with patch("hermes_cli.commands_platforms.telegram_bot_commands", return_value=catalog):
+        await adapter._register_command_menu()
+
+    adapter._bot.set_my_commands.assert_awaited_once()
+    commands = adapter._bot.set_my_commands.await_args.args[0]
+    scope = adapter._bot.set_my_commands.await_args.kwargs["scope"]
+    assert {command.command for command in commands} == {"help", "whoami", "status"}
+    assert len(commands) == 3
+    assert type(scope).__name__ == "BotCommandScopeAllPrivateChats"
+
+    deleted_scopes = {
+        type(call.kwargs["scope"]).__name__
+        for call in adapter._bot.delete_my_commands.await_args_list
+    }
+    assert deleted_scopes == {
+        "BotCommandScopeChat",
+        "BotCommandScopeDefault",
+        "BotCommandScopeAllGroupChats",
+    }
+    assert adapter._forum_command_registered == set()
+
+
+@pytest.mark.asyncio
+async def test_command_only_menu_catalog_failure_clears_stale_scopes():
+    adapter = _make_test_adapter()
+    adapter.config.extra["command_only_dm"] = True
+    adapter._forum_command_registered = {-321}
+
+    incomplete_catalog = [
+        ("help", "Help"),
+        ("whoami", "Identity"),
+    ]
+    with patch(
+        "hermes_cli.commands_platforms.telegram_bot_commands",
+        return_value=incomplete_catalog,
+    ):
+        await adapter._register_command_menu()
+
+    adapter._bot.set_my_commands.assert_not_awaited()
+    deleted_scopes = {
+        type(call.kwargs["scope"]).__name__
+        for call in adapter._bot.delete_my_commands.await_args_list
+    }
+    assert deleted_scopes == {
+        "BotCommandScopeChat",
+        "BotCommandScopeDefault",
+        "BotCommandScopeAllPrivateChats",
+        "BotCommandScopeAllGroupChats",
+    }
+    assert adapter._forum_command_registered == set()
+
+
+@pytest.mark.asyncio
+async def test_command_only_mode_does_not_register_new_forum_menus():
+    adapter = _make_test_adapter()
+    adapter.config.extra["command_only_dm"] = True
+
+    await adapter._ensure_forum_commands(_forum_message(chat_id=-456, is_forum=True))
+
+    adapter._bot.set_my_commands.assert_not_awaited()
+    adapter._bot.delete_my_commands.assert_not_awaited()
+    assert adapter._forum_command_registered == set()
+
+
+@pytest.mark.asyncio
+async def test_command_only_observer_clears_stale_forum_menu_once():
+    adapter = _make_test_adapter()
+    adapter.config.extra["command_only_dm"] = True
+    adapter._platform_event_handler = AsyncMock()
+
+    update = SimpleNamespace(
+        effective_message=SimpleNamespace(
+            chat=SimpleNamespace(id=-123, type="supergroup", is_forum=True),
+        ),
+        message_reaction=None,
+        edited_message=None,
+    )
+    await adapter._on_platform_update(update, MagicMock())
+    await adapter._on_platform_update(update, MagicMock())
+
+    adapter._bot.delete_my_commands.assert_awaited_once()
+    scope = adapter._bot.delete_my_commands.await_args.kwargs["scope"]
+    assert type(scope).__name__ == "BotCommandScopeChat"
+    assert scope.chat_id == -123
+    assert -123 not in adapter._forum_command_registered
+    adapter._platform_event_handler.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_command_only_observer_retries_menu_cleanup_after_failure():
+    adapter = _make_test_adapter()
+    adapter.config.extra["command_only_dm"] = True
+
+    update = SimpleNamespace(
+        effective_message=SimpleNamespace(
+            chat=SimpleNamespace(id=-456, type="supergroup", is_forum=True),
+        ),
+        message_reaction=None,
+        edited_message=None,
+    )
+
+    adapter._bot.delete_my_commands.side_effect = [
+        RuntimeError("temporary Telegram API failure"),
+        True,
+    ]
+
+    await adapter._on_platform_update(update, MagicMock())
+    assert -456 not in adapter._command_only_group_menu_cleanup_attempted
+
+    await adapter._on_platform_update(update, MagicMock())
+
+    assert adapter._bot.delete_my_commands.await_count == 2
+    assert -456 in adapter._command_only_group_menu_cleanup_attempted
+
+
+@pytest.mark.asyncio
+async def test_command_only_group_menu_cleanup_suppresses_concurrent_requests():
+    adapter = _make_test_adapter()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def delayed_delete(**kwargs):
+        entered.set()
+        await release.wait()
+        return True
+
+    adapter._bot.delete_my_commands.side_effect = delayed_delete
+
+    update = SimpleNamespace(
+        effective_message=SimpleNamespace(
+            chat=SimpleNamespace(id=-654, type="supergroup", is_forum=True),
+        ),
+        message_reaction=None,
+        edited_message=None,
+    )
+
+    first = asyncio.create_task(adapter._clear_command_only_group_menu(update))
+    await entered.wait()
+
+    second = asyncio.create_task(adapter._clear_command_only_group_menu(update))
+    assert await second == "supergroup"
+
+    release.set()
+    assert await first == "supergroup"
+
+    assert adapter._bot.delete_my_commands.await_count == 1
+    assert -654 in adapter._command_only_group_menu_cleanup_attempted
+    assert -654 not in adapter._command_only_group_menu_cleanup_inflight
+
+
+@pytest.mark.asyncio
+async def test_command_only_observer_does_not_clear_private_chat_menu():
+    adapter = _make_test_adapter()
+    adapter.config.extra["command_only_dm"] = True
+
+    update = SimpleNamespace(
+        effective_message=SimpleNamespace(
+            chat=SimpleNamespace(id=123, type="private", is_forum=False),
+        ),
+        message_reaction=None,
+        edited_message=None,
+    )
+    await adapter._on_platform_update(update, MagicMock())
+
+    adapter._bot.delete_my_commands.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_command_only_group_cleanup_preserves_failed_update_claim():
+    from contextvars import ContextVar
+
+    adapter = _make_test_adapter()
+    adapter.config.extra["command_only_dm"] = True
+    claim = SimpleNamespace(accepted=False, failed=True)
+    adapter._update_admission = ContextVar("telegram_failed_group_claim", default=claim)
+
+    update = SimpleNamespace(
+        effective_message=SimpleNamespace(
+            chat=SimpleNamespace(id=-789, type="supergroup", is_forum=True),
+        ),
+        message_reaction=None,
+        edited_message=None,
+    )
+    await adapter._on_platform_update(update, MagicMock())
+
+    assert claim.failed is True
+    assert claim.accepted is False
+    adapter._bot.delete_my_commands.assert_awaited_once()

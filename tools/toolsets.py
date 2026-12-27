@@ -122,6 +122,11 @@ TOOLSETS = {
         "instructions and knowledge",
         ["skills_list", "skill_view", "skill_manage"],
     ),
+    # Narrow toolset exposing only the skill-management operation.
+    "skill_management": _ts(
+        "Create, edit, and manage skill documents",
+        ["skill_manage"],
+    ),
     # web_search belongs to `web`/`search` only. Listing it here too let
     # `disabled_toolsets: [browser]` (headless/Docker deployments) strip
     # web_search from every session, because disabled toolsets are a strict

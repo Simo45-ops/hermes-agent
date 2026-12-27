@@ -54,6 +54,43 @@ if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
 
+# Telegram is a command-only control surface.
+_TELEGRAM_COMMAND_ONLY_COMMANDS = frozenset({"help", "whoami", "status"})
+
+
+def _telegram_command_only_allowed(
+    event: MessageEvent, source: SessionSource, is_internal: bool
+) -> bool:
+    """Fail closed for external Telegram input outside the approved DM commands."""
+    if is_internal or getattr(event, "internal", False):
+        return True
+
+    platform = getattr(source, "platform", None)
+    platform_value = str(getattr(platform, "value", platform)).lower()
+    if platform_value != str(Platform.TELEGRAM.value).lower():
+        return True
+
+    if getattr(source, "chat_type", None) != "dm":
+        return False
+
+    if getattr(event, "message_type", None) not in (MessageType.TEXT, MessageType.COMMAND):
+        return False
+
+    for field in (
+        "media_urls", "media_types", "media_filenames", "media_text_inlined",
+        "reply_to_message_id", "reply_to_text", "reply_to_author_id",
+        "reply_to_author_name", "prompt_response",
+    ):
+        if getattr(event, field, None):
+            return False
+
+    command = event.get_command()
+    if command not in _TELEGRAM_COMMAND_ONLY_COMMANDS:
+        return False
+
+    return not (event.get_command_args() or "").strip()
+
+
 # ``RelayMediaClient.download`` temp-file prefix: the rest of such a basename is random, not a name.
 _RELAY_MEDIA_PREFIX = "relay_media_"
 _UNKNOWN_ATTACHMENT_NAME = "(original filename unknown)"
@@ -189,6 +226,21 @@ class GatewayInboundMixin(
             return None
 
         is_internal = bool(getattr(event, "internal", False))  # e.g. background-process notifications
+
+        # Enforce command-only Telegram policy before startup queues, plugin hooks, auth,
+        # and other admission side effects. The post-hook check below catches rewrites.
+        from gateway.slash_access import command_only_dm_for_runner_source
+        if (
+            command_only_dm_for_runner_source(self, source)
+            and not _telegram_command_only_allowed(event, source, is_internal)
+        ):
+            logger.info(
+                "Dropped Telegram input outside command-only DM policy "
+                "(chat_type=%s, message_type=%s)",
+                getattr(source, "chat_type", None),
+                getattr(getattr(event, "message_type", None), "value", None),
+            )
+            return None
 
         # Ignored-channel guard runs FIRST — before startup-restore queueing, plugin hooks, auth,
         # and session setup — so an ignored channel can never reach pairing/auth/session state.
@@ -1379,6 +1431,18 @@ class GatewayInboundMixin(
         if _admitted is None:
             return None
         event, source, is_internal = _admitted
+        from gateway.slash_access import command_only_dm_for_runner_source
+        if (
+            command_only_dm_for_runner_source(self, source)
+            and not _telegram_command_only_allowed(event, source, is_internal)
+        ):
+            logger.info(
+                "Dropped Telegram input outside command-only DM policy after plugin dispatch "
+                "(chat_type=%s, message_type=%s)",
+                getattr(source, "chat_type", None),
+                getattr(getattr(event, "message_type", None), "value", None),
+            )
+            return None
         if not is_internal:
             from hermes_cli.observability.shared_metrics_events import record_gateway_slash_command
             record_gateway_slash_command(event)

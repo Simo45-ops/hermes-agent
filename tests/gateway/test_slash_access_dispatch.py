@@ -654,3 +654,20 @@ def test_every_folded_hint_names_a_live_hint_alternative():
             assert alternative in cmd.args_hint, (cmd.name, alternative)
             assert alternative not in parent_only, (cmd.name, alternative)
         assert "||" not in parent_only.replace(" ", "") and _hint_for(cmd, None) == cmd.args_hint
+
+
+@pytest.mark.asyncio
+async def test_command_only_whoami_lists_only_three_commands():
+    runner = _make_runner(
+        platform=Platform.TELEGRAM,
+        platform_extra={"command_only_dm": True},
+    )
+    result = await runner._handle_whoami_command(
+        _make_event("/whoami", _make_source(platform=Platform.TELEGRAM))
+    )
+    assert "Tier: user" in result
+    assert "/help" in result
+    assert "/whoami" in result
+    assert "/status" in result
+    assert "/restart" not in result
+    assert "/terminal" not in result

@@ -302,3 +302,10 @@ class TestInternalDynamicSecrets:
         with patch.dict(os.environ, env, clear=True):
             assert "HERMES_PROXY_TOKEN" not in build_subprocess_env(scrub_secrets=True)
             assert "HERMES_PROXY_TOKEN" not in hermes_subprocess_env(inherit_credentials=True)
+
+def test_nous_proxy_routing_control_is_always_strip():
+    from terminal_backends.local_env_policy import _is_always_strip
+
+    assert "HERMES_NOUS_PROXY_BASE_URL" in _ALWAYS_STRIP_KEYS
+    assert _is_always_strip("HERMES_NOUS_PROXY_BASE_URL")
+    assert _is_always_strip("hermes_nous_proxy_base_url")

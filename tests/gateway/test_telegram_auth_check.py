@@ -371,3 +371,85 @@ def test_multiplex_closure_handler_without_callback_falls_back_to_env(monkeypatc
     assert adapter._is_user_authorized_from_message(
         _make_message(from_user_id=555, chat_id=-100123, chat_type="group")
     ) is False
+
+
+# Telegram command-only DM mode: opt-in at the adapter boundary, before batching,
+# group observation, media download, inline-query search, or callback dispatch.
+
+@pytest.mark.parametrize("command", ["help", "whoami", "status"])
+def test_command_only_mode_allows_exact_private_commands(command):
+    adapter = _make_adapter(allow_from=["111"], command_only_dm=True)
+    msg = _make_message(
+        text=f"/{command}", from_user_id=111, chat_id=111, chat_type="private"
+    )
+    assert adapter._is_user_authorized_from_message(msg) is True
+
+
+def test_command_only_mode_allows_bot_addressed_status():
+    adapter = _make_adapter(allow_from=["111"], command_only_dm=True)
+    msg = _make_message(
+        text="/status@test_bot", from_user_id=111, chat_id=111, chat_type="private"
+    )
+    assert adapter._is_user_authorized_from_message(msg) is True
+
+
+@pytest.mark.parametrize("chat_type", ["group", "supergroup", "forum", "channel"])
+def test_command_only_mode_rejects_groups_before_observation(chat_type):
+    adapter = _make_adapter(allow_from=["111"], command_only_dm=True)
+    msg = _make_message(
+        text="/status", from_user_id=111, chat_id=-100123, chat_type=chat_type
+    )
+    assert adapter._is_user_authorized_from_message(msg) is False
+
+
+@pytest.mark.parametrize("text", [
+    "hello", "/start", "/terminal", "/status extra", "/help topic", " /status",
+])
+def test_command_only_mode_rejects_text_and_unapproved_commands(text):
+    adapter = _make_adapter(allow_from=["111"], command_only_dm=True)
+    msg = _make_message(
+        text=text, from_user_id=111, chat_id=111, chat_type="private"
+    )
+    assert adapter._is_user_authorized_from_message(msg) is False
+
+
+@pytest.mark.parametrize("field,value", [
+    ("caption", "caption text"),
+    ("photo", [object()]),
+    ("video", object()),
+    ("document", object()),
+    ("voice", object()),
+    ("location", object()),
+    ("reply_to_message", object()),
+    ("forward_origin", object()),
+    ("media_group_id", "album-1"),
+])
+def test_command_only_mode_rejects_commands_with_payloads(field, value):
+    adapter = _make_adapter(allow_from=["111"], command_only_dm=True)
+    msg = _make_message(
+        text="/status", from_user_id=111, chat_id=111, chat_type="private"
+    )
+    setattr(msg, field, value)
+    assert adapter._is_user_authorized_from_message(msg) is False
+
+
+@pytest.mark.asyncio
+async def test_command_only_mode_disables_inline_queries():
+    adapter = _make_adapter(command_only_dm=True)
+    query = SimpleNamespace(answer=AsyncMock())
+    update = SimpleNamespace(inline_query=query)
+
+    await adapter._handle_inline_query(update, SimpleNamespace())
+
+    query.answer.assert_awaited_once_with([], cache_time=0, is_personal=True)
+
+
+@pytest.mark.asyncio
+async def test_command_only_mode_disables_callback_actions():
+    adapter = _make_adapter(command_only_dm=True)
+    query = SimpleNamespace(answer=AsyncMock(), data="ea:approve")
+    update = SimpleNamespace(callback_query=query)
+
+    await adapter._handle_callback_query(update, SimpleNamespace())
+
+    query.answer.assert_awaited_once()

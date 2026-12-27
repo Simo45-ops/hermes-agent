@@ -612,3 +612,47 @@ class TestRegisterHandlers:
 
 async def _async_value(value):
     return value
+
+class TestCommandOnlyPlatformEventGuard:
+    @pytest.mark.parametrize(
+        "update_factory",
+        [
+            pytest.param(lambda: _auth_reaction_update(user_id=777), id="reaction"),
+            pytest.param(_edited_update, id="edited-message"),
+        ],
+    )
+    def test_command_only_drops_and_receipts_platform_events(self, update_factory):
+        """Command-only mode acknowledges platform events without invoking plugin hooks."""
+        from contextvars import ContextVar
+
+        adapter = _adapter(extra={"command_only_dm": True})
+        claim = SimpleNamespace(accepted=False, failed=False)
+        adapter._update_admission = ContextVar("telegram_test_claim", default=claim)
+        adapter._updates_dispatched_total = 0
+
+        handler = AsyncMock()
+        adapter.set_platform_event_handler(handler)
+
+        asyncio.run(adapter._on_platform_update(update_factory(), context=MagicMock()))
+
+        assert claim.accepted is True
+        handler.assert_not_awaited()
+
+
+class TestCommandOnlyPlatformEventAdmissionIsolation:
+    def test_unrelated_failed_core_update_is_not_accepted_by_observer(self):
+        from contextvars import ContextVar
+
+        adapter = _adapter(extra={"command_only_dm": True})
+        claim = SimpleNamespace(accepted=False, failed=True)
+        adapter._update_admission = ContextVar("telegram_failed_core_claim", default=claim)
+        adapter._updates_dispatched_total = 0
+
+        handler = AsyncMock()
+        adapter.set_platform_event_handler(handler)
+
+        update = SimpleNamespace(message_reaction=None, edited_message=None)
+        asyncio.run(adapter._on_platform_update(update, context=MagicMock()))
+
+        assert claim.accepted is False
+        handler.assert_not_awaited()

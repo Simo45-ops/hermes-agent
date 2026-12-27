@@ -10,6 +10,7 @@ import pytest
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.session import SessionSource
 from gateway.slash_access import (
+    command_only_dm_for_runner_source,
     policy_for_source,
     policy_from_extra,
 )
@@ -169,3 +170,97 @@ def test_blank_chat_type_both_scopes_gated_grants_only_the_intersection():
     assert p.can_run("999", "group-only") is False
     assert p.can_run("999", "shared") is True
     assert p.can_run("999", "help") is True
+
+
+# ---------------------------------------------------------------------------
+# Telegram command-only policy — receiving profile owns the setting
+# ---------------------------------------------------------------------------
+
+def _command_only_runner(*, enabled=False, multiplex=False, secondary=None):
+    from types import SimpleNamespace
+
+    config = GatewayConfig(
+        platforms={
+            Platform.TELEGRAM: PlatformConfig(
+                enabled=True, extra={"command_only_dm": enabled}
+            )
+        },
+        multiplex_profiles=multiplex,
+    )
+    return SimpleNamespace(
+        config=config,
+        _primary_profile_name="default",
+        _profile_configs=secondary or {},
+    )
+
+
+def test_command_only_policy_reads_primary_telegram_config():
+    runner = _command_only_runner(enabled=True)
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id="123")
+    assert command_only_dm_for_runner_source(runner, source) is True
+
+
+def test_command_only_policy_respects_disabled_setting():
+    runner = _command_only_runner(enabled=False)
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id="123")
+    assert command_only_dm_for_runner_source(runner, source) is False
+
+
+def test_command_only_policy_does_not_affect_other_platforms():
+    runner = _command_only_runner(enabled=True)
+    source = SessionSource(platform=Platform.DISCORD, chat_id="123")
+    assert command_only_dm_for_runner_source(runner, source) is False
+
+
+def test_command_only_policy_fails_closed_without_runner_config():
+    from types import SimpleNamespace
+
+    runner = SimpleNamespace(config=None)
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id="123")
+    assert command_only_dm_for_runner_source(runner, source) is True
+
+
+def test_command_only_policy_uses_secondary_receiving_profile():
+    from types import SimpleNamespace
+
+    secondary = GatewayConfig(
+        platforms={
+            Platform.TELEGRAM: PlatformConfig(
+                enabled=True, extra={"command_only_dm": True}
+            )
+        }
+    )
+    runner = _command_only_runner(
+        enabled=False, multiplex=True, secondary={"secondary": secondary}
+    )
+    source = SessionSource(
+        platform=Platform.TELEGRAM, chat_id="123", profile="secondary"
+    )
+    assert command_only_dm_for_runner_source(runner, source) is True
+
+
+def test_command_only_policy_missing_secondary_profile_fails_closed():
+    runner = _command_only_runner(enabled=False, multiplex=True)
+    source = SessionSource(
+        platform=Platform.TELEGRAM, chat_id="123", profile="secondary"
+    )
+    assert command_only_dm_for_runner_source(runner, source) is True
+
+
+def test_command_only_policy_secondary_disabled_overrides_primary():
+    from types import SimpleNamespace
+
+    secondary = GatewayConfig(
+        platforms={
+            Platform.TELEGRAM: PlatformConfig(
+                enabled=True, extra={"command_only_dm": False}
+            )
+        }
+    )
+    runner = _command_only_runner(
+        enabled=True, multiplex=True, secondary={"secondary": secondary}
+    )
+    source = SessionSource(
+        platform=Platform.TELEGRAM, chat_id="123", profile="secondary"
+    )
+    assert command_only_dm_for_runner_source(runner, source) is False

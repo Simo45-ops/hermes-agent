@@ -246,3 +246,13 @@ class TestResolveToolsetMemo:
         assert get_toolset_calls["n"] == 2, (
             "generation bump must invalidate the memo and re-resolve"
         )
+
+class TestSkillManagementToolset:
+    def test_skill_management_exposes_only_skill_manage(self):
+        assert TOOLSETS["skill_management"]["tools"] == ["skill_manage"]
+        assert resolve_toolset("skill_management") == ["skill_manage"]
+
+    def test_existing_skills_toolset_remains_unchanged(self):
+        assert TOOLSETS["skills"]["tools"] == [
+            "skills_list", "skill_view", "skill_manage",
+        ]

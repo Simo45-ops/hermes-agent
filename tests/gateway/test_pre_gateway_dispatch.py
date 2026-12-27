@@ -456,7 +456,17 @@ async def test_relay_resend_of_a_rewritten_delivery_resolves_its_admission(tmp_p
         transport = WebSocketRelayTransport(
             f"ws://127.0.0.1:{relay.sockets[0].getsockname()[1]}/relay", "telegram", "fixture-bot",
             gateway_id="fixture-gateway", upgrade_secret="fixture-secret", reconnect=True, reconnect_backoff_s=.05)
-        runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
+        runner = GatewayRunner(
+            GatewayConfig(
+                sessions_dir=tmp_path / "sessions",
+                platforms={
+                    Platform.TELEGRAM: PlatformConfig(
+                        enabled=True,
+                        extra={"command_only_dm": False},
+                    ),
+                },
+            )
+        )
         monkeypatch.setattr(runner, "_handle_message_with_agent", turn)
         authority = await initialize_session_authority(runner, profile_id="default", instance_id="relay-retry")
         adapter = RelayAdapter(PlatformConfig(enabled=True), descriptor, transport)
@@ -743,3 +753,54 @@ def test_relay_binding_moves_to_a_text_rewrite_but_never_to_a_new_source():
         carry_callback(rewritten, replace(rewritten, source=copy(rewritten.source), text="c"))
         assert _relay_callback.get()[1] is rewritten
     assert _relay_callback.get() is None
+
+
+@pytest.mark.asyncio
+async def test_command_only_telegram_rejection_precedes_pre_gateway_dispatch(monkeypatch):
+    """Disallowed Telegram input must stop before plugin hooks or admission side effects."""
+    _clear_auth_env(monkeypatch)
+    runner, _adapter = _make_runner(Platform.TELEGRAM)
+    runner.config.platforms[Platform.TELEGRAM].extra["command_only_dm"] = True
+
+    source = SessionSource(
+        platform=Platform.TELEGRAM,
+        user_id="42",
+        chat_id="42",
+        chat_type="dm",
+    )
+    event = MessageEvent(text="ordinary message", message_id="m-command-only", source=source)
+    hook_calls = []
+
+    async def _fake_hook(name, **kwargs):
+        hook_calls.append(name)
+        return [{"action": "skip", "reason": "test"}]
+
+    monkeypatch.setattr("hermes_cli.lifecycle.ainvoke_hook", _fake_hook)
+
+    result = await runner._hm_admit_event(event)
+
+    assert result is None
+    assert hook_calls == []
+
+
+@pytest.mark.asyncio
+async def test_command_only_telegram_rejects_plugin_rewrite_after_admission(monkeypatch):
+    """A plugin rewrite cannot turn an allowed control command into unrestricted input."""
+    runner, _adapter = _make_runner(Platform.TELEGRAM)
+    runner.config.platforms[Platform.TELEGRAM].extra["command_only_dm"] = True
+
+    source = SessionSource(
+        platform=Platform.TELEGRAM,
+        user_id="42",
+        chat_id="42",
+        chat_type="dm",
+    )
+    original = MessageEvent(text="/status", message_id="m-original", source=source)
+    rewritten = MessageEvent(text="/terminal", message_id="m-original", source=source)
+
+    runner._hm_admit_event = AsyncMock(return_value=(rewritten, source, False))
+
+    result = await runner._handle_message(original)
+
+    assert result is None
+    runner._hm_admit_event.assert_awaited_once_with(original)
